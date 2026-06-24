@@ -25,12 +25,13 @@ SOFTWARE.
 #ifndef FLATBUSH_H_
 #define FLATBUSH_H_
 
-#include <algorithm>    // for max, min, upper_bound
-#include <array>        // for array
-#include <cmath>        // for isnan
-#include <cstdint>      // for uint32_t, uint8_t, uint16_t, int16_t, int32_t, int8_t
-#include <cstring>      // for size_t, memcpy
-#include <functional>   // for function
+#include <algorithm>   // for max, min, upper_bound
+#include <array>       // for array
+#include <cmath>       // for isnan
+#include <cstdint>     // for uint32_t, uint8_t, uint16_t, int16_t, int32_t, int8_t
+#include <cstring>     // for size_t, memcpy
+#include <functional>  // for function
+#include <iostream>
 #include <limits>       // for numeric_limits
 #include <queue>        // for priority_queue
 #include <stdexcept>    // for invalid_argument
@@ -394,10 +395,6 @@ class Flatbush {
   static constexpr ArrayType cMaxValue = std::numeric_limits<ArrayType>::max();
   static constexpr ArrayType cMinValue = std::numeric_limits<ArrayType>::lowest();
 
-  static inline double axisDistance(ArrayType iValue, ArrayType iMin, ArrayType iMax) noexcept {
-    return iValue < iMin ? iMin - iValue : std::max(iValue - iMax, 0.0);
-  }
-
   inline bool canDoSearch(const Box<ArrayType>& iBounds) const {
 #if defined(_WIN32) || defined(_WIN64)
     // On Windows, isnan throws on anything that is not float, double or long double
@@ -416,7 +413,7 @@ class Flatbush {
 
   inline bool canDoNeighbors(const Point<ArrayType>& iPoint,
                              size_t iMaxResults,
-                             double iMaxDistSquared) const {
+                             double iMaxDist) const {
 #if defined(_WIN32) || defined(_WIN64)
     // On Windows, isnan throws on anything that is not float, double or long double
     const auto wIsNanPoint =
@@ -425,12 +422,12 @@ class Flatbush {
     const auto wIsNanPoint = (std::isnan(iPoint.mX) || std::isnan(iPoint.mY));
 #endif
 
-    const auto wDistX = axisDistance(iPoint.mX, mBounds.mMinX, mBounds.mMaxX);
-    const auto wDistY = axisDistance(iPoint.mY, mBounds.mMinY, mBounds.mMaxY);
-    const auto wDistance = wDistX * wDistX + wDistY * wDistY;
+    // instead of euclidian distance, get the closest point of the box from the point
+    const auto wNearest = closestPointOnBox(iPoint, mBounds);
+    const auto wDistance = haversine(iPoint, wNearest);
 
-    return !wIsNanPoint && iMaxResults != 0UL && !std::isnan(iMaxDistSquared) &&
-           iMaxDistSquared >= 0.0 && wDistance < iMaxDistSquared;
+    return !wIsNanPoint && iMaxResults != 0UL && !std::isnan(iMaxDist) && iMaxDist >= 0.0 &&
+           wDistance < iMaxDist;
   }
 
   Flatbush(uint32_t iNumItems, uint16_t iNodeSize) noexcept;
@@ -530,6 +527,7 @@ void Flatbush<ArrayType>::init(uint32_t iNumItems, uint32_t iNodeSize) noexcept 
   const size_t wDataSize = gHeaderByteSize + wNodesByteSize + wIndicesByteSize;
   // Views
   mData.reserve(wDataSize);
+  mData.resize(mData.capacity(), 0U);
   mBoxes = {detail::bit_cast<Box<ArrayType>*>(&mData[gHeaderByteSize]), wNumNodes};
   mIndicesUint16 = {detail::bit_cast<uint16_t*>(&mData[gHeaderByteSize + wNodesByteSize]),
                     wNumNodes};
@@ -751,14 +749,71 @@ std::vector<size_t> Flatbush<ArrayType>::search(const Box<ArrayType>& iBounds,
 
   return wResults;
 }
+template <typename PrecisionT>
+PrecisionT fbclamp(PrecisionT value, PrecisionT min, PrecisionT max) {
+  return value < min ? min : (value > max ? max : value);
+}
+
+template <typename PrecisionT>
+Point<PrecisionT> closestPointOnBox(const Point<PrecisionT>& point, const Box<PrecisionT>& box) {
+  return Point<PrecisionT>{.mX = fbclamp(point.mX, box.mMinX, box.mMaxX),
+                           .mY = fbclamp(point.mY, box.mMinY, box.mMaxY)};
+}
+constexpr double kPiD = 3.14159265358979323846264338327950288;
+constexpr double kRadPerDegD = (kPiD / 180.0);  // Degrees to radians conversion in double precision
+constexpr double kRadEarthMeters = 6378160.187;
+//
+template <typename PrecisionT>
+PrecisionT haversine(const Point<PrecisionT>& point, const Point<PrecisionT>& other) {
+  // Equal points short-circuit
+  if (point.mX == other.mX && point.mY == other.mY) {
+    return static_cast<PrecisionT>(0);
+  }
+
+  // https://en.wikipedia.org/wiki/Haversine_formula
+  // φ1, φ2 = latitudes of the two points in radians = phi1, phi2
+  // λ1, λ2 = longitudes of the two points in radians = lambda1, lambda2
+  // Δφ = dphi
+  // Δλ = dlambda
+
+  // Convert the coordinates to radians.
+  const double phi1 = point.mY * kRadPerDegD;
+  const double phi2 = other.mY * kRadPerDegD;
+  const double dphi = phi2 - phi1;
+
+  const double lambda1 = point.mX * kRadPerDegD;
+  const double lambda2 = other.mX * kRadPerDegD;
+  double dlambda = lambda2 - lambda1;
+
+  // c1 = cos φ1
+  // c2 = cos φ2
+  const double c1 = std::cos(phi1);
+  const double c2 = std::cos(phi2);
+
+  // Haversine (numerically stable for small angles)
+  // sdphi2 = = sin(Δφ/2)
+  // sdlmb2 = = sin(Δλ/2)
+  const double sdphi2 = std::sin(dphi / 2.0);
+  const double sdlmb2 = std::sin(dlambda / 2.0);
+
+  // h = sin²(Δφ/2) + c1 * cd2 * sin²(Δλ/2)
+  double h = sdphi2 * sdphi2 + c1 * c2 * sdlmb2 * sdlmb2;
+
+  // Clamp protects against cases where the two points are on opposide sides of the Earth.
+  h = std::min<double>(1, std::max<double>(0, h));
+
+  // d = 2r * arcsin(sqrt(h))
+  const double d = 2.0 * std::asin(std::sqrt(h));
+  const double meters = kRadEarthMeters * d;
+  return static_cast<PrecisionT>(meters);
+}
 
 template <typename ArrayType>
 std::vector<size_t> Flatbush<ArrayType>::neighbors(const Point<ArrayType>& iPoint,
                                                    size_t iMaxResults,
                                                    double iMaxDistance,
                                                    const FilterCb& iFilterFn) const noexcept {
-  const auto wMaxDistSquared = iMaxDistance * iMaxDistance;
-  const auto wCanLoop = canDoNeighbors(iPoint, iMaxResults, wMaxDistSquared);
+  const auto wCanLoop = canDoNeighbors(iPoint, iMaxResults, iMaxDistance);
   const auto wNumItems = numItems();
   const auto wNodeSize = nodeSize();
   auto wNodeIndex = mBoxes.size() - 1UL;
@@ -773,11 +828,11 @@ std::vector<size_t> Flatbush<ArrayType>::neighbors(const Point<ArrayType>& iPoin
     // search through child nodes
     for (auto wPosition = wNodeIndex; wPosition < wEnd; ++wPosition) {
       const size_t wIndex = (mIsWideIndex ? mIndicesUint32[wPosition] : mIndicesUint16[wPosition]);
-      const auto wDistX = axisDistance(iPoint.mX, mBoxes[wPosition].mMinX, mBoxes[wPosition].mMaxX);
-      const auto wDistY = axisDistance(iPoint.mY, mBoxes[wPosition].mMinY, mBoxes[wPosition].mMaxY);
-      const auto wDistance = wDistX * wDistX + wDistY * wDistY;
+      // instead of euclidian distance, get the closest point of the box from the point
+      const auto wNearest = closestPointOnBox(iPoint, mBoxes[wPosition]);
+      const auto wDistance = haversine(iPoint, wNearest);
 
-      if (wDistance > wMaxDistSquared) {
+      if (wDistance > iMaxDistance) {
         continue;
       } else if (wNodeIndex >= wNumItems) {
         wQueue.emplace(wIndex << 1U, wDistance);
